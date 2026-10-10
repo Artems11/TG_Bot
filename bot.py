@@ -119,30 +119,48 @@ def is_admin(uid: int) -> bool:
 
 
 async def get_solved(user_id: int) -> set[str]:
-    """Множество task_key (например 1_3), решённых верно"""
+    correct, _ = await get_progress_maps(user_id)
+    return correct
+
+async def get_progress_maps(user_id: int) -> tuple[set[str], set[str]]:
+    """Возвращает (решённые верно, пробовали с ошибкой)"""
+    correct, wrong = set(), set()
     async with aiosqlite.connect(DB_NAME) as db:
         async with db.execute(
-            "SELECT task_key FROM progress WHERE user_id = ? AND is_correct = 1",
+            "SELECT task_key, is_correct FROM progress WHERE user_id = ?",
             (user_id,)
         ) as cur:
-            rows = await cur.fetchall()
-    return {r[0] for r in rows}
+            async for key, ok in cur:
+                if ok:
+                    correct.add(key)
+                else:
+                    wrong.add(key)
+    return correct, wrong
 
 
 async def mark_progress(user_id: int, task_key: str, is_correct: bool):
     async with aiosqlite.connect(DB_NAME) as db:
-        await db.execute(
-            """
-            INSERT INTO progress (user_id, task_key, is_correct)
-            VALUES (?, ?, ?)
-            ON CONFLICT(user_id, task_key) DO UPDATE SET
-                is_correct = CASE
-                    WHEN progress.is_correct = 1 THEN 1
-                    ELSE excluded.is_correct
-                END
-            """,
-            (user_id, task_key, 1 if is_correct else 0)
-        )
+        if is_correct:
+            # верный ответ всегда перекрывает предыдущий
+            await db.execute(
+                """
+                INSERT INTO progress (user_id, task_key, is_correct)
+                VALUES (?, ?, 1)
+                ON CONFLICT(user_id, task_key) DO UPDATE SET is_correct = 1
+                """,
+                (user_id, task_key)
+            )
+        else:
+            # ошибку пишем только если ещё не решено верно
+            await db.execute(
+                """
+                INSERT INTO progress (user_id, task_key, is_correct)
+                VALUES (?, ?, 0)
+                ON CONFLICT(user_id, task_key) DO UPDATE SET
+                    is_correct = CASE WHEN progress.is_correct = 1 THEN 1 ELSE 0 END
+                """,
+                (user_id, task_key)
+            )
         await db.commit()
 
 
@@ -166,29 +184,23 @@ async def is_base_completed(user_id: int, base: str) -> bool:
 
 
 async def next_proto(user_id: int, task_key: str, current_proto: str) -> str | None:
-    """Следующий нерешённый прототип того же task_key, иначе следующий по порядку, иначе None"""
-    solved = await get_solved(user_id)
+    """Строго следующий прототип по номеру: 5 → 6 → 7 ..."""
     async with aiosqlite.connect(DB_NAME) as db:
         async with db.execute(
-            "SELECT number FROM tasks WHERE number LIKE ? ORDER BY number",
+            "SELECT number FROM tasks WHERE number LIKE ?",
             (f"{task_key}_%",)
         ) as cur:
-            all_nums = [r[0] for r in await cur.fetchall()]
+            rows = await cur.fetchall()
 
-    if not all_nums:
+    if not rows:
         return None
 
-    # сначала ищем первый нерешённый
-    for n in all_nums:
-        if n not in solved:
-            return n.split("_")[1]
-
-    # все решены — вернём следующий после текущего (циклически не нужно)
-    protos = [n.split("_")[1] for n in all_nums]
+    protos = sorted({int(n[0].split("_")[1]) for n in rows})
     try:
-        idx = protos.index(current_proto)
-        if idx + 1 < len(protos):
-            return protos[idx + 1]
+        cur = int(current_proto)
+        for p in protos:
+            if p > cur:
+                return str(p)
     except ValueError:
         pass
     return None
@@ -254,30 +266,37 @@ def variant_kb_1921() -> InlineKeyboardMarkup:
 
 
 async def proto_kb(user_id: int, task_key: str) -> InlineKeyboardMarkup:
-    solved = await get_solved(user_id)
+    correct, wrong = await get_progress_maps(user_id)
     buttons = []
     row = []
-    for p in range(1, 9):
-        key = f"{task_key}_{p}"
-        # проверяем, есть ли вообще такой прототип
-        async with aiosqlite.connect(DB_NAME) as db:
+
+    async with aiosqlite.connect(DB_NAME) as db:
+        for p in range(1, 9):
+            key = f"{task_key}_{p}"
             async with db.execute("SELECT 1 FROM tasks WHERE number = ?", (key,)) as cur:
-                exists = await cur.fetchone()
-        if not exists:
-            continue
-        done = key in solved
-        row.append(InlineKeyboardButton(
-            text=f"#{p}",
-            callback_data=f"proto_{task_key}_{p}",
-            style="success" if done else None
-        ))
-        if len(row) == 4:
-            buttons.append(row)
-            row = []
+                if not await cur.fetchone():
+                    continue
+
+            style = None
+            if key in correct:
+                style = "success"
+            elif key in wrong:
+                style = "danger"
+
+            row.append(InlineKeyboardButton(
+                text=f"#{p}",
+                callback_data=f"proto_{task_key}_{p}",
+                style=style
+            ))
+            if len(row) == 4:
+                buttons.append(row)
+                row = []
+
     if row:
         buttons.append(row)
+
     buttons.append([
-        InlineKeyboardButton(text="⬅️ Назад", callback_data="start_check"),
+        InlineKeyboardButton(text="⬅️ К заданиям", callback_data="start_check"),
         InlineKeyboardButton(text="🏠 Меню", callback_data="menu", style="primary"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -292,24 +311,30 @@ def after_correct_kb(task_key: str, next_p: str | None) -> InlineKeyboardMarkup:
             style="success"
         )])
     rows.append([
-        InlineKeyboardButton(text="📋 К заданиям", callback_data="start_check"),
+        InlineKeyboardButton(text="📋 К прототипам", callback_data=f"task_{task_key}"),
         InlineKeyboardButton(text="🏠 Меню", callback_data="menu", style="primary"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def after_wrong_kb(task_key: str, proto: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
+def after_wrong_kb(task_key: str, proto: str, next_p: str | None) -> InlineKeyboardMarkup:
+    rows = [
         [InlineKeyboardButton(
-            text="🔄 Попробовать ещё раз",
+            text="🔄 Ещё раз",
             callback_data=f"proto_{task_key}_{proto}",
             style="danger"
-        )],
-        [
-            InlineKeyboardButton(text="📋 К заданиям", callback_data="start_check"),
-            InlineKeyboardButton(text="🏠 Меню", callback_data="menu", style="primary"),
-        ]
+        )]
+    ]
+    if next_p:
+        rows.append([InlineKeyboardButton(
+            text=f"➡️ Следующий #{next_p}",
+            callback_data=f"proto_{task_key}_{next_p}"
+        )])
+    rows.append([
+        InlineKeyboardButton(text="📋 К прототипам", callback_data=f"task_{task_key}"),
+        InlineKeyboardButton(text="🏠 Меню", callback_data="menu", style="primary"),
     ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 # ==================== Хендлеры ====================
@@ -420,18 +445,18 @@ async def process_answer(message: Message, state: FSMContext):
         await state.clear()
         return
 
-    correct = str(row[0]).strip()
-    is_correct = user_answer.lower().replace(" ", "") == correct.lower().replace(" ", "")
+    correct_ans = str(row[0]).strip()
+    is_correct = user_answer.lower().replace(" ", "") == correct_ans.lower().replace(" ", "")
 
     await mark_progress(uid, key, is_correct)
+    nxt = await next_proto(uid, task, proto)
 
     if is_correct:
-        nxt = await next_proto(uid, task, proto)
         text = f"✅ <b>Верно!</b>\nЗадание <code>{key}</code>"
         kb = after_correct_kb(task, nxt)
     else:
         text = f"❌ <b>Неверно</b>\nЗадание <code>{key}</code>"
-        kb = after_wrong_kb(task, proto)
+        kb = after_wrong_kb(task, proto, nxt)
 
     await message.answer(text, reply_markup=kb, parse_mode="HTML")
     await state.clear()
