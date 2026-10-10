@@ -11,6 +11,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from dotenv import load_dotenv
+from datetime import datetime
 
 load_dotenv()
 
@@ -60,6 +61,14 @@ async def init_db():
                 task_key TEXT,
                 is_correct INTEGER DEFAULT 0,
                 PRIMARY KEY (user_id, task_key)
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                full_name TEXT,
+                updated_at TEXT
             )
         """)
         await db.commit()
@@ -346,6 +355,7 @@ async def cmd_start(message: Message, state: FSMContext):
         "Выбери задание:",
         reply_markup=await main_menu_kb(message.from_user.id)
     )
+    await save_user(message.from_user)
 
 
 @dp.callback_query(F.data == "menu")
@@ -429,6 +439,7 @@ async def choose_proto(callback: CallbackQuery, state: FSMContext):
 
 @dp.message(CheckAnswer.waiting_answer)
 async def process_answer(message: Message, state: FSMContext):
+    await save_user(message.from_user)
     data = await state.get_data()
     key = data["key"]
     task = data["task"]
@@ -484,6 +495,196 @@ async def cmd_list(message: Message):
         text += f"<b>{n}</b> → <code>{a}</code>\n"
     for i in range(0, len(text), 4000):
         await message.answer(text[i:i + 4000], parse_mode="HTML")
+
+async def save_user(user):
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute(
+            """
+            INSERT INTO users (user_id, username, full_name, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username = excluded.username,
+                full_name = excluded.full_name,
+                updated_at = excluded.updated_at
+            """,
+            (
+                user.id,
+                user.username or "",
+                (user.full_name or "").strip(),
+                datetime.utcnow().isoformat(timespec="seconds")
+            )
+        )
+        await db.commit()
+
+@dp.message(Command("stats"))
+async def cmd_stats(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+
+    async with aiosqlite.connect(DB_NAME) as db:
+        async with db.execute("""
+            SELECT u.user_id, u.username, u.full_name,
+                   SUM(CASE WHEN p.is_correct = 1 THEN 1 ELSE 0 END) AS ok,
+                   SUM(CASE WHEN p.is_correct = 0 THEN 1 ELSE 0 END) AS bad,
+                   COUNT(p.task_key) AS total
+            FROM users u
+            LEFT JOIN progress p ON p.user_id = u.user_id
+            GROUP BY u.user_id
+            ORDER BY ok DESC, total DESC
+        """) as cur:
+            rows = await cur.fetchall()
+
+    if not rows:
+        return await message.answer("Пока никто не решал.")
+
+    text = "📊 <b>Статистика учеников</b>\n\n"
+    buttons = []
+
+    for uid, username, full_name, ok, bad, total in rows:
+        ok = ok or 0
+        bad = bad or 0
+        name = full_name or username or str(uid)
+        nick = f"@{username}" if username else "—"
+        text += f"• <b>{name}</b> ({nick})\n  ✅ {ok}  ❌ {bad}  всего попыток: {total}\n"
+        buttons.append([InlineKeyboardButton(
+            text=f"{name} ({ok}✅)",
+            callback_data=f"admin_user_{uid}"
+        )])
+
+    buttons.append([InlineKeyboardButton(text="🏠 Меню", callback_data="menu", style="primary")])
+    await message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons), parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("admin_user_"))
+async def admin_user_detail(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return await callback.answer("Нет доступа", show_alert=True)
+
+    uid = int(callback.data.split("_")[-1])
+
+    async with aiosqlite.connect(DB_NAME) as db:
+        async with db.execute(
+            "SELECT username, full_name FROM users WHERE user_id = ?", (uid,)
+        ) as cur:
+            u = await cur.fetchone()
+
+        async with db.execute(
+            """
+            SELECT task_key, is_correct
+            FROM progress
+            WHERE user_id = ?
+            ORDER BY task_key
+            """,
+            (uid,)
+        ) as cur:
+            rows = await cur.fetchall()
+
+    if not u:
+        return await callback.answer("Ученик не найден", show_alert=True)
+
+    username, full_name = u
+    name = full_name or username or str(uid)
+    nick = f"@{username}" if username else "—"
+
+    if not rows:
+        text = f"👤 <b>{name}</b> ({nick})\n\nПока нет попыток."
+    else:
+        ok = [k for k, c in rows if c == 1]
+        bad = [k for k, c in rows if c == 0]
+        text = f"👤 <b>{name}</b> ({nick})\n\n"
+        text += f"✅ Верно ({len(ok)}):\n"
+        text += (", ".join(f"<code>{k}</code>" for k in ok) if ok else "—") + "\n\n"
+        text += f"❌ Неверно / не засчитано ({len(bad)}):\n"
+        text += (", ".join(f"<code>{k}</code>" for k in bad) if bad else "—")
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⬅️ К списку", callback_data="admin_stats")],
+        [InlineKeyboardButton(text="🏠 Меню", callback_data="menu", style="primary")],
+    ])
+    await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "admin_stats")
+async def admin_stats_cb(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return await callback.answer("Нет доступа", show_alert=True)
+
+    # переиспользуем ту же логику, что и /stats
+    class FakeMessage:
+        def __init__(self, cb):
+            self.from_user = cb.from_user
+            self.answer = cb.message.answer
+            self.edit = cb.message.edit_text
+
+    # проще просто вызвать текст заново:
+    async with aiosqlite.connect(DB_NAME) as db:
+        async with db.execute("""
+            SELECT u.user_id, u.username, u.full_name,
+                   SUM(CASE WHEN p.is_correct = 1 THEN 1 ELSE 0 END) AS ok,
+                   SUM(CASE WHEN p.is_correct = 0 THEN 1 ELSE 0 END) AS bad,
+                   COUNT(p.task_key) AS total
+            FROM users u
+            LEFT JOIN progress p ON p.user_id = u.user_id
+            GROUP BY u.user_id
+            ORDER BY ok DESC, total DESC
+        """) as cur:
+            rows = await cur.fetchall()
+
+    if not rows:
+        await callback.message.edit_text("Пока никто не решал.")
+        return await callback.answer()
+
+    text = "📊 <b>Статистика учеников</b>\n\n"
+    buttons = []
+    for uid, username, full_name, ok, bad, total in rows:
+        ok = ok or 0
+        bad = bad or 0
+        name = full_name or username or str(uid)
+        nick = f"@{username}" if username else "—"
+        text += f"• <b>{name}</b> ({nick})\n  ✅ {ok}  ❌ {bad}  всего: {total}\n"
+        buttons.append([InlineKeyboardButton(
+            text=f"{name} ({ok}✅)",
+            callback_data=f"admin_user_{uid}"
+        )])
+    buttons.append([InlineKeyboardButton(text="🏠 Меню", callback_data="menu", style="primary")])
+    await callback.message.edit_text(
+        text,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
+
+def admin_panel_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📊 Статистика учеников", callback_data="admin_stats")],
+        [InlineKeyboardButton(text="🔄 Обновить ответы из таблицы", callback_data="admin_reload", style="primary")],
+        [InlineKeyboardButton(text="🏠 Меню", callback_data="menu", style="primary")],
+    ])
+
+@dp.message(Command("admin"))
+async def cmd_admin(message: Message):
+    if not is_admin(message.from_user.id):
+        return  # молча игнорируем учеников
+    await message.answer(
+        "🔐 <b>Админ-панель</b>\n\nВыбери действие:",
+        reply_markup=admin_panel_kb(),
+        parse_mode="HTML"
+    )
+
+@dp.callback_query(F.data == "admin_reload")
+async def admin_reload(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return await callback.answer("Нет доступа", show_alert=True)
+
+    await callback.answer("Загружаю…")
+    ok = await load_from_google()
+    text = "✅ Ответы из Google Таблицы обновлены" if ok else "❌ Не удалось загрузить таблицу"
+    await callback.message.edit_text(
+        text,
+        reply_markup=admin_panel_kb()
+    )
 
 
 async def main():
