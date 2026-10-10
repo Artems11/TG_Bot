@@ -5,7 +5,7 @@ import pandas as pd
 import aiohttp
 from io import StringIO
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import Command, CommandObject
+from aiogram.filters import Command
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -16,23 +16,36 @@ load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_IDS = [int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
-
-# Ссылка на Google Таблицу (export CSV)
 GOOGLE_SHEET_CSV = "https://docs.google.com/spreadsheets/d/1bHSLD_Ru9HIVtlKMBADj8DlMXyz_MdBs37nC_KlHJcE/export?format=csv&gid=0"
 
 bot = Bot(token=BOT_TOKEN)
-storage = MemoryStorage()
-dp = Dispatcher(storage=storage)
-
+dp = Dispatcher(storage=MemoryStorage())
 DB_NAME = "homework.db"
 
-# ==================== FSM ====================
+# Базовые номера заданий (как на клавиатуре)
+BASE_TASKS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12",
+              "13", "14", "15", "16", "17", "18", "19-21", "22", "23", "24", "25", "26", "27"]
+
+# Какие реальные ключи входят в «логический» номер
+TASK_KEYS = {
+    "1": ["1"], "2": ["2"], "3": ["3"], "4": ["4"], "5": ["5"], "6": ["6"],
+    "7": ["7g", "7s"],
+    "8": ["8"], "9": ["9"], "10": ["10"], "11": ["11"], "12": ["12"],
+    "13": ["13"], "14": ["14"],
+    "15": ["15", "15o"],
+    "16": ["16"], "17": ["17"], "18": ["18"],
+    "19-21": ["19", "20", "21"],
+    "22": ["22"], "23": ["23"], "24": ["24"], "25": ["25"], "26": ["26"], "27": ["27"],
+}
+
+
 class CheckAnswer(StatesGroup):
     choosing_task = State()
+    choosing_variant = State()   # для 7, 15, 19-21
     choosing_proto = State()
     waiting_answer = State()
 
-# ==================== База данных ====================
+
 async def init_db():
     async with aiosqlite.connect(DB_NAME) as db:
         await db.execute("""
@@ -41,218 +54,353 @@ async def init_db():
                 answer TEXT NOT NULL
             )
         """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS progress (
+                user_id INTEGER,
+                task_key TEXT,
+                is_correct INTEGER DEFAULT 0,
+                PRIMARY KEY (user_id, task_key)
+            )
+        """)
         await db.commit()
 
-async def load_from_google():
-    """Загружает все ответы из Google Таблицы"""
+
+async def load_from_google() -> bool:
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(GOOGLE_SHEET_CSV) as resp:
                 if resp.status != 200:
-                    print(f"Ошибка загрузки таблицы: {resp.status}")
+                    print(f"Ошибка загрузки: {resp.status}")
                     return False
                 text = await resp.text()
 
         df = pd.read_csv(StringIO(text), header=None)
-
-        # Маппинг колонок
-        # 0 - прототип (#1, #2...), дальше задания
         col_map = {}
         for col_idx in range(1, df.shape[1]):
             header = str(df.iloc[0, col_idx]).strip()
-            if header.startswith("№"):
-                # Чистим название
-                name = header.replace("№", "").strip()
-                if "графика" in name.lower():
-                    key = "7g"
-                elif "звук" in name.lower():
-                    key = "7s"
-                elif "отрезки" in name.lower():
-                    key = "15o"
-                else:
-                    key = name.split()[0]  # просто номер
-                col_map[col_idx] = key
+            if not header.startswith("№"):
+                continue
+            name = header.replace("№", "").strip().lower()
+            if "графика" in name:
+                key = "7g"
+            elif "звук" in name:
+                key = "7s"
+            elif "отрезки" in name:
+                key = "15o"
+            else:
+                key = name.split()[0]
+            col_map[col_idx] = key
 
         async with aiosqlite.connect(DB_NAME) as db:
-            await db.execute("DELETE FROM tasks")  # очищаем старые
-
+            await db.execute("DELETE FROM tasks")
             for row_idx in range(1, df.shape[0]):
                 proto = str(df.iloc[row_idx, 0]).replace("#", "").strip()
                 if not proto.isdigit():
                     continue
-
                 for col_idx, task_key in col_map.items():
                     value = df.iloc[row_idx, col_idx]
                     if pd.isna(value) or str(value).strip() == "":
                         continue
-                    answer = str(value).strip()
                     number = f"{task_key}_{proto}"
                     await db.execute(
                         "INSERT OR REPLACE INTO tasks (number, answer) VALUES (?, ?)",
-                        (number, answer)
+                        (number, str(value).strip())
                     )
             await db.commit()
-
-        print("Ответы из Google Таблицы успешно загружены")
+        print("Ответы из Google Таблицы загружены")
         return True
     except Exception as e:
-        print(f"Ошибка при загрузке Google Таблицы: {e}")
+        print(f"Ошибка Google Таблицы: {e}")
         return False
 
-def is_admin(user_id: int) -> bool:
-    return user_id in ADMIN_IDS
+
+def is_admin(uid: int) -> bool:
+    return uid in ADMIN_IDS
+
+
+async def get_solved(user_id: int) -> set[str]:
+    """Множество task_key (например 1_3), решённых верно"""
+    async with aiosqlite.connect(DB_NAME) as db:
+        async with db.execute(
+            "SELECT task_key FROM progress WHERE user_id = ? AND is_correct = 1",
+            (user_id,)
+        ) as cur:
+            rows = await cur.fetchall()
+    return {r[0] for r in rows}
+
+
+async def mark_progress(user_id: int, task_key: str, is_correct: bool):
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute(
+            """
+            INSERT INTO progress (user_id, task_key, is_correct)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id, task_key) DO UPDATE SET
+                is_correct = CASE
+                    WHEN progress.is_correct = 1 THEN 1
+                    ELSE excluded.is_correct
+                END
+            """,
+            (user_id, task_key, 1 if is_correct else 0)
+        )
+        await db.commit()
+
+
+async def is_base_completed(user_id: int, base: str) -> bool:
+    """Все существующие прототипы логического номера решены верно"""
+    keys = TASK_KEYS.get(base, [base])
+    solved = await get_solved(user_id)
+
+    async with aiosqlite.connect(DB_NAME) as db:
+        for key in keys:
+            # сколько прототипов есть для этого ключа
+            async with db.execute(
+                "SELECT number FROM tasks WHERE number LIKE ?", (f"{key}_%",)
+            ) as cur:
+                existing = [r[0] for r in await cur.fetchall()]
+            if not existing:
+                continue
+            if not all(n in solved for n in existing):
+                return False
+    return True
+
+
+async def next_proto(user_id: int, task_key: str, current_proto: str) -> str | None:
+    """Следующий нерешённый прототип того же task_key, иначе следующий по порядку, иначе None"""
+    solved = await get_solved(user_id)
+    async with aiosqlite.connect(DB_NAME) as db:
+        async with db.execute(
+            "SELECT number FROM tasks WHERE number LIKE ? ORDER BY number",
+            (f"{task_key}_%",)
+        ) as cur:
+            all_nums = [r[0] for r in await cur.fetchall()]
+
+    if not all_nums:
+        return None
+
+    # сначала ищем первый нерешённый
+    for n in all_nums:
+        if n not in solved:
+            return n.split("_")[1]
+
+    # все решены — вернём следующий после текущего (циклически не нужно)
+    protos = [n.split("_")[1] for n in all_nums]
+    try:
+        idx = protos.index(current_proto)
+        if idx + 1 < len(protos):
+            return protos[idx + 1]
+    except ValueError:
+        pass
+    return None
+
 
 # ==================== Клавиатуры ====================
-def tasks_keyboard() -> InlineKeyboardMarkup:
-    # Основные задания + варианты
-    buttons = [
+async def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
+    rows = []
+    row = []
+    for i, base in enumerate(BASE_TASKS):
+        done = await is_base_completed(user_id, base)
+        btn = InlineKeyboardButton(
+            text=base,
+            callback_data=f"base_{base}",
+            style="success" if done else None
+        )
+        row.append(btn)
+        if len(row) == 6 or i == len(BASE_TASKS) - 1:
+            rows.append(row)
+            row = []
+    rows.append([InlineKeyboardButton(text="🏠 Меню", callback_data="menu", style="primary")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def variant_kb_7() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="1", callback_data="task_1"),
-            InlineKeyboardButton(text="2", callback_data="task_2"),
-            InlineKeyboardButton(text="3", callback_data="task_3"),
-            InlineKeyboardButton(text="4", callback_data="task_4"),
-            InlineKeyboardButton(text="5", callback_data="task_5"),
-            InlineKeyboardButton(text="6", callback_data="task_6"),
+            InlineKeyboardButton(text="7 (графика)", callback_data="task_7g"),
+            InlineKeyboardButton(text="7 (звук)", callback_data="task_7s"),
         ],
         [
-            InlineKeyboardButton(text="7g", callback_data="task_7g"),
-            InlineKeyboardButton(text="7s", callback_data="task_7s"),
-            InlineKeyboardButton(text="8", callback_data="task_8"),
-            InlineKeyboardButton(text="9", callback_data="task_9"),
-            InlineKeyboardButton(text="10", callback_data="task_10"),
-            InlineKeyboardButton(text="11", callback_data="task_11"),
-        ],
+            InlineKeyboardButton(text="⬅️ Назад", callback_data="start_check"),
+            InlineKeyboardButton(text="🏠 Меню", callback_data="menu", style="primary"),
+        ]
+    ])
+
+
+def variant_kb_15() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="12", callback_data="task_12"),
-            InlineKeyboardButton(text="13", callback_data="task_13"),
-            InlineKeyboardButton(text="14", callback_data="task_14"),
             InlineKeyboardButton(text="15", callback_data="task_15"),
-            InlineKeyboardButton(text="15o", callback_data="task_15o"),
-            InlineKeyboardButton(text="16", callback_data="task_16"),
+            InlineKeyboardButton(text="15 (отрезки)", callback_data="task_15o"),
         ],
         [
-            InlineKeyboardButton(text="17", callback_data="task_17"),
-            InlineKeyboardButton(text="18", callback_data="task_18"),
+            InlineKeyboardButton(text="⬅️ Назад", callback_data="start_check"),
+            InlineKeyboardButton(text="🏠 Меню", callback_data="menu", style="primary"),
+        ]
+    ])
+
+
+def variant_kb_1921() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
             InlineKeyboardButton(text="19", callback_data="task_19"),
             InlineKeyboardButton(text="20", callback_data="task_20"),
             InlineKeyboardButton(text="21", callback_data="task_21"),
-            InlineKeyboardButton(text="22", callback_data="task_22"),
         ],
         [
-            InlineKeyboardButton(text="23", callback_data="task_23"),
-            InlineKeyboardButton(text="24", callback_data="task_24"),
-            InlineKeyboardButton(text="25", callback_data="task_25"),
-            InlineKeyboardButton(text="26", callback_data="task_26"),
-            InlineKeyboardButton(text="27", callback_data="task_27"),
-        ],
-        [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel")]
-    ]
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
-
-def proto_keyboard(task: str) -> InlineKeyboardMarkup:
-    buttons = [
-        [
-            InlineKeyboardButton(text="#1", callback_data=f"proto_{task}_1"),
-            InlineKeyboardButton(text="#2", callback_data=f"proto_{task}_2"),
-            InlineKeyboardButton(text="#3", callback_data=f"proto_{task}_3"),
-            InlineKeyboardButton(text="#4", callback_data=f"proto_{task}_4"),
-        ],
-        [
-            InlineKeyboardButton(text="#5", callback_data=f"proto_{task}_5"),
-            InlineKeyboardButton(text="#6", callback_data=f"proto_{task}_6"),
-            InlineKeyboardButton(text="#7", callback_data=f"proto_{task}_7"),
-            InlineKeyboardButton(text="#8", callback_data=f"proto_{task}_8"),
-        ],
-        [
-            InlineKeyboardButton(text="⬅️ Назад", callback_data="back_to_tasks"),
-            InlineKeyboardButton(text="❌ Отмена", callback_data="cancel")
+            InlineKeyboardButton(text="⬅️ Назад", callback_data="start_check"),
+            InlineKeyboardButton(text="🏠 Меню", callback_data="menu", style="primary"),
         ]
-    ]
+    ])
+
+
+async def proto_kb(user_id: int, task_key: str) -> InlineKeyboardMarkup:
+    solved = await get_solved(user_id)
+    buttons = []
+    row = []
+    for p in range(1, 9):
+        key = f"{task_key}_{p}"
+        # проверяем, есть ли вообще такой прототип
+        async with aiosqlite.connect(DB_NAME) as db:
+            async with db.execute("SELECT 1 FROM tasks WHERE number = ?", (key,)) as cur:
+                exists = await cur.fetchone()
+        if not exists:
+            continue
+        done = key in solved
+        row.append(InlineKeyboardButton(
+            text=f"#{p}",
+            callback_data=f"proto_{task_key}_{p}",
+            style="success" if done else None
+        ))
+        if len(row) == 4:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
+    buttons.append([
+        InlineKeyboardButton(text="⬅️ Назад", callback_data="start_check"),
+        InlineKeyboardButton(text="🏠 Меню", callback_data="menu", style="primary"),
+    ])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
-def result_keyboard(task: str, proto: str, is_correct: bool) -> InlineKeyboardMarkup:
-    color_text = "✅ Верно" if is_correct else "❌ Неверно"
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=color_text, callback_data="ignore")],
-        [
-            InlineKeyboardButton(text="🔄 Ещё раз", callback_data=f"proto_{task}_{proto}"),
-            InlineKeyboardButton(text="📋 Другое задание", callback_data="start_check")
-        ],
-        [InlineKeyboardButton(text="🏠 Главное меню", callback_data="cancel")]
+
+def after_correct_kb(task_key: str, next_p: str | None) -> InlineKeyboardMarkup:
+    rows = []
+    if next_p:
+        rows.append([InlineKeyboardButton(
+            text=f"➡️ Следующий #{next_p}",
+            callback_data=f"proto_{task_key}_{next_p}",
+            style="success"
+        )])
+    rows.append([
+        InlineKeyboardButton(text="📋 К заданиям", callback_data="start_check"),
+        InlineKeyboardButton(text="🏠 Меню", callback_data="menu", style="primary"),
     ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def after_wrong_kb(task_key: str, proto: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="🔄 Попробовать ещё раз",
+            callback_data=f"proto_{task_key}_{proto}",
+            style="danger"
+        )],
+        [
+            InlineKeyboardButton(text="📋 К заданиям", callback_data="start_check"),
+            InlineKeyboardButton(text="🏠 Меню", callback_data="menu", style="primary"),
+        ]
+    ])
+
 
 # ==================== Хендлеры ====================
 @dp.message(Command("start"))
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
-    text = (
-        "Привет! Я бот для проверки ответов ЕГЭ по информатике.\n\n"
-        "Нажми кнопку ниже, чтобы начать проверку:"
+    await message.answer(
+        "Привет! Бот для проверки ответов ЕГЭ по информатике.\n\n"
+        "Выбери задание:",
+        reply_markup=await main_menu_kb(message.from_user.id)
     )
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ Проверить ответ", callback_data="start_check")]
-    ])
-    await message.answer(text, reply_markup=kb)
+
+
+@dp.callback_query(F.data == "menu")
+async def cb_menu(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.edit_text(
+        "Главное меню. Выбери задание:",
+        reply_markup=await main_menu_kb(callback.from_user.id)
+    )
+    await callback.answer()
+
 
 @dp.callback_query(F.data == "start_check")
 async def start_check(callback: CallbackQuery, state: FSMContext):
     await state.set_state(CheckAnswer.choosing_task)
     await callback.message.edit_text(
         "Выбери номер задания:",
-        reply_markup=tasks_keyboard()
+        reply_markup=await main_menu_kb(callback.from_user.id)
     )
     await callback.answer()
 
-@dp.callback_query(F.data == "cancel")
-async def cancel(callback: CallbackQuery, state: FSMContext):
-    await state.clear()
-    await callback.message.edit_text("Главное меню.\nНажми /start чтобы начать заново.")
+
+@dp.callback_query(F.data.startswith("base_"))
+async def choose_base(callback: CallbackQuery, state: FSMContext):
+    base = callback.data.split("_", 1)[1]
+
+    if base == "7":
+        await state.set_state(CheckAnswer.choosing_variant)
+        await callback.message.edit_text("Задание 7 — выбери вариант:", reply_markup=variant_kb_7())
+    elif base == "15":
+        await state.set_state(CheckAnswer.choosing_variant)
+        await callback.message.edit_text("Задание 15 — выбери вариант:", reply_markup=variant_kb_15())
+    elif base == "19-21":
+        await state.set_state(CheckAnswer.choosing_variant)
+        await callback.message.edit_text("Задания 19–21 — выбери номер:", reply_markup=variant_kb_1921())
+    else:
+        await state.update_data(task=base)
+        await state.set_state(CheckAnswer.choosing_proto)
+        await callback.message.edit_text(
+            f"Задание <b>{base}</b>\nВыбери прототип:",
+            reply_markup=await proto_kb(callback.from_user.id, base),
+            parse_mode="HTML"
+        )
     await callback.answer()
 
-@dp.callback_query(F.data == "back_to_tasks")
-async def back_to_tasks(callback: CallbackQuery, state: FSMContext):
-    await state.set_state(CheckAnswer.choosing_task)
-    await callback.message.edit_text(
-        "Выбери номер задания:",
-        reply_markup=tasks_keyboard()
-    )
-    await callback.answer()
 
 @dp.callback_query(F.data.startswith("task_"))
-async def choose_task(callback: CallbackQuery, state: FSMContext):
-    task = callback.data.split("_")[1]
+async def choose_task_variant(callback: CallbackQuery, state: FSMContext):
+    task = callback.data.split("_", 1)[1]  # 7g / 7s / 15 / 15o / 19 / 20 / 21
     await state.update_data(task=task)
     await state.set_state(CheckAnswer.choosing_proto)
     await callback.message.edit_text(
-        f"Задание <b>{task}</b>\nВыбери номер прототипа:",
-        reply_markup=proto_keyboard(task),
+        f"Задание <b>{task}</b>\nВыбери прототип:",
+        reply_markup=await proto_kb(callback.from_user.id, task),
         parse_mode="HTML"
     )
     await callback.answer()
 
+
 @dp.callback_query(F.data.startswith("proto_"))
 async def choose_proto(callback: CallbackQuery, state: FSMContext):
-    parts = callback.data.split("_")
-    task = parts[1]
-    proto = parts[2]
+    _, task, proto = callback.data.split("_")
     key = f"{task}_{proto}"
 
     async with aiosqlite.connect(DB_NAME) as db:
-        async with db.execute("SELECT answer FROM tasks WHERE number = ?", (key,)) as cursor:
-            row = await cursor.fetchone()
+        async with db.execute("SELECT answer FROM tasks WHERE number = ?", (key,)) as cur:
+            row = await cur.fetchone()
 
     if not row:
-        await callback.answer("Для этого прототипа ответа пока нет", show_alert=True)
+        await callback.answer("Для этого прототипа ответа нет", show_alert=True)
         return
 
     await state.update_data(task=task, proto=proto, key=key)
     await state.set_state(CheckAnswer.waiting_answer)
-
     await callback.message.edit_text(
-        f"Ты выбрал задание <b>{key}</b>\n\nНапиши свой ответ:",
+        f"Задание <b>{key}</b>\n\nНапиши свой ответ:",
         parse_mode="HTML"
     )
     await callback.answer()
+
 
 @dp.message(CheckAnswer.waiting_answer)
 async def process_answer(message: Message, state: FSMContext):
@@ -261,10 +409,11 @@ async def process_answer(message: Message, state: FSMContext):
     task = data["task"]
     proto = data["proto"]
     user_answer = message.text.strip()
+    uid = message.from_user.id
 
     async with aiosqlite.connect(DB_NAME) as db:
-        async with db.execute("SELECT answer FROM tasks WHERE number = ?", (key,)) as cursor:
-            row = await cursor.fetchone()
+        async with db.execute("SELECT answer FROM tasks WHERE number = ?", (key,)) as cur:
+            row = await cur.fetchone()
 
     if not row:
         await message.answer("Ошибка: задание не найдено.")
@@ -274,54 +423,50 @@ async def process_answer(message: Message, state: FSMContext):
     correct = str(row[0]).strip()
     is_correct = user_answer.lower().replace(" ", "") == correct.lower().replace(" ", "")
 
-    if is_correct:
-        text = f"✅ <b>Верно!</b>\n\nЗадание <code>{key}</code>"
-    else:
-        text = f"❌ <b>Неверно</b>\n\nЗадание <code>{key}</code>"
+    await mark_progress(uid, key, is_correct)
 
-    await message.answer(
-        text,
-        reply_markup=result_keyboard(task, proto, is_correct),
-        parse_mode="HTML"
-    )
+    if is_correct:
+        nxt = await next_proto(uid, task, proto)
+        text = f"✅ <b>Верно!</b>\nЗадание <code>{key}</code>"
+        kb = after_correct_kb(task, nxt)
+    else:
+        text = f"❌ <b>Неверно</b>\nЗадание <code>{key}</code>"
+        kb = after_wrong_kb(task, proto)
+
+    await message.answer(text, reply_markup=kb, parse_mode="HTML")
     await state.clear()
 
-@dp.callback_query(F.data == "ignore")
-async def ignore_callback(callback: CallbackQuery):
-    await callback.answer()
 
-# ==================== Админ ====================
 @dp.message(Command("reload"))
 async def cmd_reload(message: Message):
     if not is_admin(message.from_user.id):
         return
-    success = await load_from_google()
-    if success:
-        await message.answer("✅ Ответы из Google Таблицы обновлены")
-    else:
-        await message.answer("❌ Не удалось загрузить таблицу")
+    ok = await load_from_google()
+    await message.answer("✅ Таблица обновлена" if ok else "❌ Не удалось загрузить таблицу")
+
 
 @dp.message(Command("list"))
 async def cmd_list(message: Message):
     if not is_admin(message.from_user.id):
         return
     async with aiosqlite.connect(DB_NAME) as db:
-        async with db.execute("SELECT number, answer FROM tasks ORDER BY number") as cursor:
-            rows = await cursor.fetchall()
+        async with db.execute("SELECT number, answer FROM tasks ORDER BY number") as cur:
+            rows = await cur.fetchall()
     if not rows:
         return await message.answer("База пуста")
-    text = "📋 Задания в базе:\n\n"
-    for num, ans in rows:
-        text += f"<b>{num}</b> → <code>{ans}</code>\n"
+    text = "📋 Задания:\n\n"
+    for n, a in rows:
+        text += f"<b>{n}</b> → <code>{a}</code>\n"
     for i in range(0, len(text), 4000):
-        await message.answer(text[i:i+4000], parse_mode="HTML")
+        await message.answer(text[i:i + 4000], parse_mode="HTML")
 
-# ==================== Запуск ====================
+
 async def main():
     await init_db()
     await load_from_google()
-    print("Бот запущен...")
+    print("Бот запущен")
     await dp.start_polling(bot)
+
 
 if __name__ == "__main__":
     asyncio.run(main())
