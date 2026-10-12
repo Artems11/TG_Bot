@@ -12,6 +12,10 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from dotenv import load_dotenv
 from datetime import datetime
+from aiogram.types import BotCommand, BotCommandScopeDefault, BotCommandScopeChat
+import os
+
+
 
 load_dotenv()
 
@@ -21,7 +25,7 @@ GOOGLE_SHEET_CSV = "https://docs.google.com/spreadsheets/d/1bHSLD_Ru9HIVtlKMBADj
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
-DB_NAME = "homework.db"
+DB_NAME = os.path.join("data", "homework.db")
 
 # Базовые номера заданий (как на клавиатуре)
 BASE_TASKS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12",
@@ -36,18 +40,19 @@ TASK_KEYS = {
     "15": ["15", "15o"],
     "16": ["16"], "17": ["17"], "18": ["18"],
     "19-21": ["19", "20", "21"],
-    "22": ["22"], "23": ["23"], "24": ["24"], "25": ["25"], "26": ["26"], "27": ["27"],
+    "22": ["22"], "23": ["23"], "24": ["24"], "25": ["25m", "25d"], "26": ["26"], "27": ["27"],
 }
 
 
 class CheckAnswer(StatesGroup):
     choosing_task = State()
-    choosing_variant = State()   # для 7, 15, 19-21
+    choosing_variant = State()  # для 7, 15, 19-21
     choosing_proto = State()
     waiting_answer = State()
 
 
 async def init_db():
+    os.makedirs("data", exist_ok=True)
     async with aiosqlite.connect(DB_NAME) as db:
         await db.execute("""
             CREATE TABLE IF NOT EXISTS tasks (
@@ -96,6 +101,10 @@ async def load_from_google() -> bool:
                 key = "7s"
             elif "отрезки" in name:
                 key = "15o"
+            elif "делител" in name:  # № 25 (делители)
+                key = "25d"
+            elif "маск" in name:  # № 25 (маски)
+                key = "25m"
             else:
                 key = name.split()[0]
             col_map[col_idx] = key
@@ -131,13 +140,14 @@ async def get_solved(user_id: int) -> set[str]:
     correct, _ = await get_progress_maps(user_id)
     return correct
 
+
 async def get_progress_maps(user_id: int) -> tuple[set[str], set[str]]:
     """Возвращает (решённые верно, пробовали с ошибкой)"""
     correct, wrong = set(), set()
     async with aiosqlite.connect(DB_NAME) as db:
         async with db.execute(
-            "SELECT task_key, is_correct FROM progress WHERE user_id = ?",
-            (user_id,)
+                "SELECT task_key, is_correct FROM progress WHERE user_id = ?",
+                (user_id,)
         ) as cur:
             async for key, ok in cur:
                 if ok:
@@ -174,30 +184,32 @@ async def mark_progress(user_id: int, task_key: str, is_correct: bool):
 
 
 async def is_base_completed(user_id: int, base: str) -> bool:
-    """Все существующие прототипы логического номера решены верно"""
+    """True, только если есть хотя бы 1 прототип и ВСЕ существующие решены верно."""
     keys = TASK_KEYS.get(base, [base])
     solved = await get_solved(user_id)
 
+    any_exists = False
     async with aiosqlite.connect(DB_NAME) as db:
         for key in keys:
-            # сколько прототипов есть для этого ключа
             async with db.execute(
-                "SELECT number FROM tasks WHERE number LIKE ?", (f"{key}_%",)
+                    "SELECT number FROM tasks WHERE number LIKE ?",
+                    (f"{key}_%",)
             ) as cur:
                 existing = [r[0] for r in await cur.fetchall()]
             if not existing:
                 continue
+            any_exists = True
             if not all(n in solved for n in existing):
                 return False
-    return True
+    return any_exists
 
 
 async def next_proto(user_id: int, task_key: str, current_proto: str) -> str | None:
     """Строго следующий прототип по номеру: 5 → 6 → 7 ..."""
     async with aiosqlite.connect(DB_NAME) as db:
         async with db.execute(
-            "SELECT number FROM tasks WHERE number LIKE ?",
-            (f"{task_key}_%",)
+                "SELECT number FROM tasks WHERE number LIKE ?",
+                (f"{task_key}_%",)
         ) as cur:
             rows = await cur.fetchall()
 
@@ -266,6 +278,19 @@ def variant_kb_1921() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="19", callback_data="task_19"),
             InlineKeyboardButton(text="20", callback_data="task_20"),
             InlineKeyboardButton(text="21", callback_data="task_21"),
+        ],
+        [
+            InlineKeyboardButton(text="⬅️ Назад", callback_data="start_check"),
+            InlineKeyboardButton(text="🏠 Меню", callback_data="menu", style="primary"),
+        ]
+    ])
+
+
+def variant_kb_25() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="25 (делители)", callback_data="task_25d"),
+            InlineKeyboardButton(text="25 (маски)", callback_data="task_25m"),
         ],
         [
             InlineKeyboardButton(text="⬅️ Назад", callback_data="start_check"),
@@ -391,6 +416,12 @@ async def choose_base(callback: CallbackQuery, state: FSMContext):
     elif base == "19-21":
         await state.set_state(CheckAnswer.choosing_variant)
         await callback.message.edit_text("Задания 19–21 — выбери номер:", reply_markup=variant_kb_1921())
+    elif base == "25":
+        await state.set_state(CheckAnswer.choosing_variant)
+        await callback.message.edit_text(
+            "Задание 25 — выбери вариант:",
+            reply_markup=variant_kb_25()
+        )
     else:
         await state.update_data(task=base)
         await state.set_state(CheckAnswer.choosing_proto)
@@ -496,6 +527,7 @@ async def cmd_list(message: Message):
     for i in range(0, len(text), 4000):
         await message.answer(text[i:i + 4000], parse_mode="HTML")
 
+
 async def save_user(user):
     async with aiosqlite.connect(DB_NAME) as db:
         await db.execute(
@@ -515,6 +547,7 @@ async def save_user(user):
             )
         )
         await db.commit()
+
 
 @dp.message(Command("stats"))
 async def cmd_stats(message: Message):
@@ -555,6 +588,78 @@ async def cmd_stats(message: Message):
     await message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons), parse_mode="HTML")
 
 
+@dp.message(Command("answers"))
+async def cmd_answers(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    await message.answer(
+        "Выбери задание, чтобы посмотреть правильные ответы:",
+        reply_markup=await answers_tasks_kb()
+    )
+
+
+async def answers_tasks_kb() -> InlineKeyboardMarkup:
+    rows, row = [], []
+    for i, base in enumerate(BASE_TASKS):
+        row.append(InlineKeyboardButton(text=base, callback_data=f"ans_base_{base}"))
+        if len(row) == 6 or i == len(BASE_TASKS) - 1:
+            rows.append(row)
+            row = []
+    rows.append([InlineKeyboardButton(text="🔐 Админка", callback_data="admin_panel", style="primary")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.callback_query(F.data.startswith("ans_base_"))
+async def admin_show_answers(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return await callback.answer("Нет доступа", show_alert=True)
+
+    base = callback.data.split("_", 2)[2]
+    keys = TASK_KEYS.get(base, [base])
+
+    lines = [f"📌 <b>Ответы: {base}</b>\n"]
+    async with aiosqlite.connect(DB_NAME) as db:
+        for key in keys:
+            async with db.execute(
+                    "SELECT number, answer FROM tasks WHERE number LIKE ? ORDER BY number",
+                    (f"{key}_%",)
+            ) as cur:
+                rows = await cur.fetchall()
+            if not rows:
+                continue
+            lines.append(f"\n<b>{key}</b>:")
+            for num, ans in rows:
+                lines.append(f"  <code>{num}</code> → <code>{ans}</code>")
+
+    text = "\n".join(lines) if len(lines) > 1 else "Для этого задания ответов нет."
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⬅️ К списку", callback_data="admin_answers")],
+        [InlineKeyboardButton(text="🔐 Админка", callback_data="admin_panel", style="primary")],
+    ])
+
+    # длинные сообщения режем
+    if len(text) > 4000:
+        await callback.message.edit_text(text[:4000], parse_mode="HTML")
+        for i in range(4000, len(text), 4000):
+            await callback.message.answer(text[i:i + 4000], parse_mode="HTML")
+        await callback.message.answer("—", reply_markup=kb)
+    else:
+        await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "admin_answers")
+async def admin_answers_menu(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return await callback.answer("Нет доступа", show_alert=True)
+    await callback.message.edit_text(
+        "Выбери задание, чтобы посмотреть правильные ответы:",
+        reply_markup=await answers_tasks_kb()
+    )
+    await callback.answer()
+
+
 @dp.callback_query(F.data.startswith("admin_user_"))
 async def admin_user_detail(callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
@@ -564,18 +669,18 @@ async def admin_user_detail(callback: CallbackQuery):
 
     async with aiosqlite.connect(DB_NAME) as db:
         async with db.execute(
-            "SELECT username, full_name FROM users WHERE user_id = ?", (uid,)
+                "SELECT username, full_name FROM users WHERE user_id = ?", (uid,)
         ) as cur:
             u = await cur.fetchone()
 
         async with db.execute(
-            """
-            SELECT task_key, is_correct
-            FROM progress
-            WHERE user_id = ?
-            ORDER BY task_key
-            """,
-            (uid,)
+                """
+                SELECT task_key, is_correct
+                FROM progress
+                WHERE user_id = ?
+                ORDER BY task_key
+                """,
+                (uid,)
         ) as cur:
             rows = await cur.fetchall()
 
@@ -656,12 +761,26 @@ async def admin_stats_cb(callback: CallbackQuery):
     await callback.answer()
 
 
+@dp.callback_query(F.data == "admin_panel")
+async def admin_panel_cb(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return await callback.answer("Нет доступа", show_alert=True)
+    await callback.message.edit_text(
+        "🔐 <b>Админ-панель</b>",
+        reply_markup=admin_panel_kb(),
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
+
 def admin_panel_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📊 Статистика учеников", callback_data="admin_stats")],
+        [InlineKeyboardButton(text="📝 Правильные ответы", callback_data="admin_answers")],
         [InlineKeyboardButton(text="🔄 Обновить ответы из таблицы", callback_data="admin_reload", style="primary")],
         [InlineKeyboardButton(text="🏠 Меню", callback_data="menu", style="primary")],
     ])
+
 
 @dp.message(Command("admin"))
 async def cmd_admin(message: Message):
@@ -672,6 +791,7 @@ async def cmd_admin(message: Message):
         reply_markup=admin_panel_kb(),
         parse_mode="HTML"
     )
+
 
 @dp.callback_query(F.data == "admin_reload")
 async def admin_reload(callback: CallbackQuery):
@@ -687,9 +807,45 @@ async def admin_reload(callback: CallbackQuery):
     )
 
 
+@dp.message(Command("menu"))
+async def cmd_menu(message: Message, state: FSMContext):
+    await state.clear()
+    await save_user(message.from_user)
+    await message.answer(
+        "Выбери задание:",
+        reply_markup=await main_menu_kb(message.from_user.id)
+    )
+
+
+async def setup_commands():
+    # Команды для всех
+    common = [
+        BotCommand(command="start", description="Запуск / главное меню"),
+        BotCommand(command="menu", description="Открыть меню заданий"),
+    ]
+    await bot.set_my_commands(common, scope=BotCommandScopeDefault())
+
+    # Команды только для админов (в личке с ботом)
+    admin_cmds = common + [
+        BotCommand(command="admin", description="Админ-панель"),
+        BotCommand(command="stats", description="Статистика учеников"),
+        BotCommand(command="answers", description="Правильные ответы"),
+        BotCommand(command="reload", description="Обновить ответы из таблицы"),
+    ]
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.set_my_commands(
+                admin_cmds,
+                scope=BotCommandScopeChat(chat_id=admin_id)
+            )
+        except Exception as e:
+            print(f"Не удалось поставить команды для {admin_id}: {e}")
+
+
 async def main():
     await init_db()
     await load_from_google()
+    await setup_commands()
     print("Бот запущен")
     await dp.start_polling(bot)
 
