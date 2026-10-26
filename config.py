@@ -6,7 +6,7 @@ load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_IDS = [int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
-DB_NAME = os.path.join("homework.db")
+DB_NAME = os.path.join("data", "homework.db")
 
 HW_SHEET_CSV = (
     "https://docs.google.com/spreadsheets/d/"
