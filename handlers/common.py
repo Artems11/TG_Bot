@@ -41,7 +41,11 @@ async def cb_menu(callback: CallbackQuery, state: FSMContext):
 async def process_answer(message: Message, state: FSMContext):
     data = await state.get_data()
     key = data["key"]
+    task = data["task"]
+    proto = data["proto"]
+    mode = data.get("mode", "hw")
     uid = message.from_user.id
+
     await save_user(message.from_user)
 
     correct_ans = await get_answer(key)
@@ -51,31 +55,40 @@ async def process_answer(message: Message, state: FSMContext):
         return
 
     user_answer = message.text.strip()
-    is_correct = user_answer.lower().replace(" ", "") == correct_ans.lower().replace(" ", "")
+    is_correct = (
+        user_answer.lower().replace(" ", "")
+        == correct_ans.lower().replace(" ", "")
+    )
     await mark_progress(uid, key, is_correct)
 
-    mode = data.get("mode", "hw")
-
+    # ----- ЗДЕСЬ -----
     if mode == "prob":
+        # логика пробников (как у тебя была)
         from handlers.probniki import build_after_prob_kb
         month = data["month"]
         num = data["proto"]
         text = (
             f"✅ <b>Верно!</b>\nПробник, задание <code>{num}</code>"
-            if is_correct else
-            f"❌ <b>Неверно</b>\nПробник, задание <code>{num}</code>"
+            if is_correct
+            else f"❌ <b>Неверно</b>\nПробник, задание <code>{num}</code>"
         )
         kb = await build_after_prob_kb(month, num, is_correct)
     else:
+        # ----- ДОМАШКА: next_existing -----
+        from db import next_existing
         from handlers.homework import build_after_hw_kb
-        task, proto = data["task"], data["proto"]
-        nxt = await next_proto(task, proto)
+
+        nxt = await next_existing(task, proto)  # ("20", "1") или None
+
         text = (
             f"✅ <b>Верно!</b>\nЗадание <code>{key}</code>"
-            if is_correct else
-            f"❌ <b>Неверно</b>\nЗадание <code>{key}</code>"
+            if is_correct
+            else f"❌ <b>Неверно</b>\nЗадание <code>{key}</code>"
         )
+
+        # если build_after_hw_kb принимает (task, proto, next_pair, is_correct)
         kb = build_after_hw_kb(task, proto, nxt, is_correct)
+    # ----- конец -----
 
     await message.answer(text, reply_markup=kb, parse_mode="HTML")
     await state.clear()
