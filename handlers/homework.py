@@ -143,37 +143,40 @@ async def proto_kb(user_id: int, task_key: str) -> InlineKeyboardMarkup:
 def build_after_hw_kb(
     task: str,
     proto: str,
-    next_p: str | None,
+    nxt: tuple[str, str] | None,  # ("20", "1") или None
     is_correct: bool,
 ) -> InlineKeyboardMarkup:
     rows = []
+
     if is_correct:
-        if next_p:
-            rows.append([
-                InlineKeyboardButton(
-                    text=f"➡️ Следующий #{next_p}",
-                    callback_data=f"proto_{task}_{next_p}",
-                    style="success",
-                )
-            ])
+        if nxt:
+            n_task, n_proto = nxt
+            rows.append([InlineKeyboardButton(
+                text=f"➡️ Следующий {n_task}_{n_proto}",
+                callback_data=f"proto_{n_task}_{n_proto}",
+                style="success",
+            )])
     else:
-        rows.append([
-            InlineKeyboardButton(
-                text="🔄 Ещё раз",
-                callback_data=f"proto_{task}_{proto}",
-                style="danger",
-            )
-        ])
-        if next_p:
-            rows.append([
-                InlineKeyboardButton(
-                    text=f"➡️ Следующий #{next_p}",
-                    callback_data=f"proto_{task}_{next_p}",
-                )
-            ])
+        rows.append([InlineKeyboardButton(
+            text="🔄 Ещё раз",
+            callback_data=f"proto_{task}_{proto}",
+            style="danger",
+        )])
+        if nxt:
+            n_task, n_proto = nxt
+            rows.append([InlineKeyboardButton(
+                text=f"➡️ Следующий {n_task}_{n_proto}",
+                callback_data=f"proto_{n_task}_{n_proto}",
+            )])
+
+    # «к прототипам»: для 19–21 — к base_19-21, иначе к task_X
+    if task in ("19", "20", "21"):
+        back_cb = "base_19-21"
+    else:
+        back_cb = f"task_{task}"
 
     rows.append([
-        InlineKeyboardButton(text="📋 К прототипам", callback_data=f"task_{task}"),
+        InlineKeyboardButton(text="📋 К прототипам", callback_data=back_cb),
         InlineKeyboardButton(text="🏠 Меню", callback_data="menu", style="primary"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
