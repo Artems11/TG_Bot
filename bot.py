@@ -5,6 +5,8 @@ from aiogram.fsm.storage.memory import MemoryStorage
 
 from config import BOT_TOKEN, ADMIN_IDS
 from db import init_db, load_all
+from teacher_db import init_teacher
+from handlers.teacher import reminders
 from handlers import setup_routers
 
 bot = Bot(token=BOT_TOKEN)
@@ -18,6 +20,7 @@ async def setup_commands():
     ]
     await bot.set_my_commands(common, scope=BotCommandScopeDefault())
     admin_cmds = common + [
+        BotCommand(command="teacher", description="Кабинет преподавателя"),
         BotCommand(command="admin", description="Админ-панель"),
         BotCommand(command="stats", description="Статистика"),
         BotCommand(command="reload", description="Обновить ответы"),
@@ -31,11 +34,17 @@ async def setup_commands():
 
 async def main():
     await init_db()
+    await init_teacher()
     await load_all()
     await setup_commands()
     dp.include_router(setup_routers())
     print("Бот запущен")
-    await dp.start_polling(bot)
+    task = asyncio.create_task(reminders(bot))
+    try:
+        await dp.start_polling(bot)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 if __name__ == "__main__":

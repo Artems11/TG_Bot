@@ -3,3 +3,5 @@ aiosqlite==0.20.0
 python-dotenv==1.0.1
 pandas==2.2.3
 aiohttp==3.10.10
+
+tzdata>=2024.1
