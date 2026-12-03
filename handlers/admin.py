@@ -23,6 +23,7 @@ router = Router()
 
 def admin_panel_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📅 Кабинет преподавателя", callback_data="t:menu")],
         [InlineKeyboardButton(text="📊 Статистика учеников", callback_data="admin_stats")],
         [InlineKeyboardButton(text="📝 Правильные ответы", callback_data="admin_answers")],
         [InlineKeyboardButton(
