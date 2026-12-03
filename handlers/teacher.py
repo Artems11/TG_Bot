@@ -1,6 +1,7 @@
 import asyncio, logging, calendar
 from datetime import datetime,timedelta
 from aiogram import Router,F
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State,StatesGroup
@@ -14,12 +15,46 @@ class Input(StatesGroup): waiting=State()
 STATUS={'plan':'⏳ План','done':'✅ Проведено','miss':'❌ Пропущено','cancel':'⚪ Отменено','moved':'🔄 Перенесено'}
 def kb(rows): return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t,callback_data='t:'+v) for t,v in row] for row in rows])
 def back(): return [('◀ Кабинет','menu')]
-async def show(m,text,rows): await m.answer(text,reply_markup=kb(rows+[back()]))
+# One active teacher screen per private chat. Notifications remain separate.
+_screens = {}
+
+async def safe_delete(m, message_id):
+    try:
+        await m.bot.delete_message(chat_id=m.chat.id, message_id=message_id)
+    except (TelegramBadRequest, TelegramForbiddenError):
+        logging.debug('Could not delete message %s', message_id)
+
+async def show(m, text, rows):
+    chat_id = m.chat.id
+    markup = kb(rows + [back()])
+    previous = _screens.get(chat_id)
+    # Callback messages are bot messages; text input comes from the admin.
+    target = m.message_id if m.from_user and m.from_user.is_bot else previous
+    if target is not None:
+        try:
+            await m.bot.edit_message_text(chat_id=chat_id, message_id=target,
+                                          text=text, reply_markup=markup)
+        except TelegramBadRequest as exc:
+            if 'message is not modified' not in str(exc).lower():
+                if not any(x in str(exc).lower() for x in (
+                    'message to edit not found', "message can't be edited", 'there is no text in the message to edit')):
+                    raise
+                target = None
+        except TelegramForbiddenError:
+            target = None
+    if target is None:
+        sent = await m.answer(text, reply_markup=markup)
+        target = sent.message_id
+    _screens[chat_id] = target
+    if previous is not None and previous != target:
+        await safe_delete(m, previous)
+
 async def menu(m): await show(m,'Кабинет преподавателя',[ [('Ученики','students'),('Расписание','day')],[('Неделя','week'),('Месяц','month')],[('Отчёты','reports'),('Часовой пояс','tz')],[('Незаполненные занятия','pending')]])
 @router.message(Command('teacher'))
-async def command(m,state): await state.clear(); await menu(m)
+async def command(m,state):
+    await state.clear(); await menu(m); await safe_delete(m,m.message_id)
 async def ask(m,state,action,ident,prompt):
-    await state.set_state(Input.waiting); await state.set_data({'action':action,'id':ident}); await show(m,prompt,[])
+    await state.set_state(Input.waiting); await state.set_data({'action':action,'id':ident,'prompt':prompt}); await show(m,prompt,[])
 async def student(uid,i):
     r=await query('SELECT * FROM t_students WHERE owner=? AND id=?',(uid,i)); return r[0] if r else None
 async def lesson(uid,i):
@@ -98,7 +133,7 @@ async def callback(c,state):
     elif action=='reports':await show(m,'Отчёты',[[('Неделя','rw'),('Месяц','rm'),('Год','ry')],[('Произвольный период','custom')]])
     elif action in ('rw','rm','ry'):await report(m,uid,*bounds(now,{'rw':'week','rm':'month','ry':'year'}[action]))
     elif action=='custom':await ask(m,state,action,0,'Начало; конец (включительно), ГГГГ-ММ-ДД; ГГГГ-ММ-ДД')
-@router.message(Input.waiting,F.text)
+@router.message(Input.waiting,F.text,~F.text.startswith("/"))
 async def receive(m,state):
     if m.text.startswith('/'): await state.clear(); return await menu(m)
     uid=m.from_user.id; data=await state.get_data(); action=data['action']; i=data['id']; tz=await tz_for(uid); now=datetime.now(tz); text=m.text.strip()
@@ -151,7 +186,10 @@ async def receive(m,state):
                 if await conflict(uid,start,l['duration'],i):raise ValueError('Время занято')
                 await query("UPDATE t_lessons SET start=?,status='moved',notified=0 WHERE id=?",(start,i),True)
             await state.clear(); return await lesson_card(m,uid,i)
-    except ValueError as e:await m.answer('Проверь формат и значения. '+str(e))
+    except ValueError as e:
+        await show(m, data.get('prompt','Введи данные повторно.')+'\n\nПроверь формат и значения. '+str(e), [])
+    finally:
+        await safe_delete(m,m.message_id)
 async def reminders(bot):
     while True:
         for uid in ADMIN_IDS:
